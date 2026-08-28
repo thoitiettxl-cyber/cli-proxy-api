@@ -6,7 +6,7 @@ Date: 2026-08-27
 
 ## Status
 
-Active
+Ready for completion
 
 ## Outcome
 
@@ -71,8 +71,8 @@ Out of scope:
   lock, v1.1 controller quarantine/lock bridge, daemon lock-FD isolation,
   content-addressed install/update publication, unprivileged core probes,
   checked purge, and complete license packaging.
-- [ ] Commit/push the product release, publish and verify GitHub assets, then
-  record the final result before finalization.
+- [x] Committed and pushed the product release, published both GitHub assets,
+  downloaded them again, and verified tag, digests, bytes, and ZIP integrity.
 
 ## Decisions
 
@@ -113,10 +113,22 @@ Promote lasting product or architecture decisions into repository-owned decision
   `.key`, or private-key payload — passed.
 - Final artifact SHA-256 before commit:
   `32912c2430e253afe0367b14ac42c90ced851279604feb9628218b75fe61f69a`.
-- Commit/push and GitHub Release asset verification — pending.
+- Commit `81e2474e5f74286b7359fe3627e7fe14496cde9d` is on `origin/main` and
+  tag `v1.2.0` resolves to the same commit — passed.
+- Public GitHub Release `v1.2.0` contains the ZIP and checksum sidecar in
+  uploaded state. Re-downloaded assets matched the local files byte-for-byte;
+  ZIP SHA-256 remained
+  `32912c2430e253afe0367b14ac42c90ced851279604feb9628218b75fe61f69a`,
+  and `unzip -tq` passed.
 
 ## Result
 
-Implementation and local executable proof are complete. Android installation
-and runtime execution were intentionally not performed. Commit, push, and
-GitHub Release publication remain pending.
+Implementation, commit, push, and public release publication are complete.
+GitHub Release:
+https://github.com/thoitiettxl-cyber/cli-proxy-api/releases/tag/v1.2.0
+
+The release tag points to commit
+`81e2474e5f74286b7359fe3627e7fe14496cde9d`. Both published assets were
+downloaded and independently matched against the validated local outputs.
+Android installation and live runtime execution were intentionally not
+performed.
