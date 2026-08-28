@@ -1,5 +1,28 @@
 # CLIProxyAPI Magisk Module Changelog
 
+## v1.2.0 — 2026-08-27
+
+- Added an Alpine ARM64 release builder that downloads checksum-pinned
+  CLIProxyAPI and Android-patched glibc inputs without requiring Termux
+  packages or `glibc-runner`.
+- Updated the bundled plugin-capable core to CLIProxyAPI `7.2.144`, retaining
+  its verified `GLIBC_2.17` baseline.
+- Bundled the minimal runtime set from Android-patched glibc `2.44` and
+  preflighted it through `ld-linux-aarch64.so.1` directly.
+- Switched the default outbound trust bundle to Alpine's
+  `/etc/ssl/cert.pem` and added pinned source and third-party license
+  provenance to release ZIPs.
+- Hardened builds with HTTPS-only downloads, SHA-256 checks, AArch64/ELF and
+  dependency validation, secret/private-key rejection, and deterministic ZIP
+  metadata.
+- Mark non-locked local/runtime builds as explicit `_UNATTESTED` development
+  artifacts and normalize staged file modes for reproducible ZIP metadata.
+- Hardened installs and `cpactl` lifecycle operations with one root-owned lock
+  outside the purge tree, strict update archive allowlisting, unprivileged
+  candidate preflights, legacy-controller quarantine, daemon lock-FD isolation,
+  safe same-version no-ops, content-addressed atomic release publication,
+  rollback, and refreshed provenance.
+
 ## v1.1.0 — 2026-07-16
 
 - Stop bundling CLIProxyAPI plugins in the module ZIP.

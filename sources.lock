@@ -1,0 +1,19 @@
+# Pinned, reviewable build inputs for the default Alpine ARM64 release build.
+# Update version, URL, and SHA-256 together after reviewing each upstream release.
+LOCK_CPA_VERSION=7.2.144
+LOCK_CPA_COMMIT=d36b776c790a4d58027fd4fb434800fb5334bceb
+LOCK_CPA_ARCHIVE=CLIProxyAPI_7.2.144_linux_aarch64.tar.gz
+LOCK_CPA_URL=https://github.com/router-for-me/CLIProxyAPI/releases/download/v7.2.144/CLIProxyAPI_7.2.144_linux_aarch64.tar.gz
+LOCK_CPA_SHA256=2485871d6b683c6edfd5ab1e9188166628a5e0ccb1ec76f5b1f2e7efb3fc8151
+LOCK_CPA_MAX_GLIBC=2.17
+
+LOCK_GLIBC_VERSION=2.44
+LOCK_GLIBC_RECIPE_COMMIT=954c6b200aa001088fcc420550b9304dd81229b8
+LOCK_GLIBC_PACKAGE=glibc_2.44_aarch64.deb
+LOCK_GLIBC_URL=https://packages-cf.termux.dev/apt/termux-glibc/pool/stable/g/glibc/glibc_2.44_aarch64.deb
+LOCK_GLIBC_SHA256=5392d254e84c436e96783bcb6ffffe429d6b24c7ad00490f23f06f66c4769fb6
+
+LOCK_CA_PACKAGE=ca-certificates-bundle-20260611-r0
+LOCK_CA_APORTS_COMMIT=e41cbd2ae991adfe8df298ba8e8e777e90bd0e03
+LOCK_CA_FILE=/etc/ssl/cert.pem
+LOCK_CA_SHA256=b8d837841b88bfaa1a0fa827cbca8e2576418dd47c9fc4bb7f1f9d89c83111b9

@@ -13,8 +13,9 @@ PLUGIN_DIR=$PLUGIN_ROOT/linux/arm64
 RUN_DIR=$DATA_DIR/run
 LOG_DIR=$DATA_DIR/logs
 BACKUP_DIR=$DATA_DIR/backups
+CONTROL_DIR=$DATA_DIR/.controller
 PID_FILE=$RUN_DIR/cpa.pid
-LOCK_FILE=$RUN_DIR/cpa.lock
+LOCK_FILE=${CPA_LIFECYCLE_LOCK:-${DATA_DIR}.lifecycle.lock}
 ENABLED_FILE=$RUN_DIR/enabled
 CORE_LOG=$LOG_DIR/cli-proxy-api.log
 CTL_LOG=$LOG_DIR/controller.log
@@ -60,15 +61,42 @@ runtime_paths() {
   export LOADER LIB_DIR BINARY CA_FILE PLUGIN_DIR RUNTIME_VERSION
 }
 
+run_core_binary() {
+  loader_path=$1
+  library_path=$2
+  binary_path=$3
+  shift 3
+  if [ "$(id -u)" = 0 ] && [ ! -f "$DATA_DIR/config/allow-root-core" ]; then
+    "$BUSYBOX" timeout 10 "$BUSYBOX" setuidgid "$CORE_UID:$CORE_GID" \
+      "$loader_path" --library-path "$library_path" "$binary_path" "$@"
+  else
+    "$BUSYBOX" timeout 10 "$loader_path" --library-path "$library_path" "$binary_path" "$@"
+  fi
+}
+
+prepare_lifecycle_lock() {
+  case "$LOCK_FILE" in /*) ;; *) die "lifecycle lock path must be absolute" ;; esac
+  lock_parent=${LOCK_FILE%/*}
+  [ -d "$lock_parent" ] || die "lifecycle lock parent is missing: $lock_parent"
+  [ ! -L "$LOCK_FILE" ] || die "lifecycle lock must not be a symlink"
+  { [ ! -e "$LOCK_FILE" ] || [ -f "$LOCK_FILE" ]; } || die "lifecycle lock must be a regular file"
+  : >"$LOCK_FILE" || die "unable to create lifecycle lock"
+  chmod 0600 "$LOCK_FILE"
+  [ "$(id -u)" != 0 ] || chown 0:0 "$LOCK_FILE" 2>/dev/null || die "unable to own lifecycle lock"
+}
+
 prepare_mutable_dirs() {
   mkdir -p "$DATA_DIR" "$DATA_DIR/config" "$AUTH_DIR" "$PLUGIN_DATA_DIR" \
     "$PLUGIN_DIR" "$RUN_DIR" "$LOG_DIR" "$BACKUP_DIR" \
-    "$DATA_DIR/releases" "$RUN_DIR/tmp"
+    "$DATA_DIR/releases" "$RUN_DIR/tmp" "$CONTROL_DIR"
   chmod 0711 "$DATA_DIR"
+  chmod 0755 "$DATA_DIR/releases"
+  chmod 0700 "$CONTROL_DIR"
   chmod 0700 "$DATA_DIR/config" "$AUTH_DIR" "$DATA_DIR/data" \
     "$PLUGIN_ROOT" "$PLUGIN_DIR" "$PLUGIN_DATA_DIR" "$RUN_DIR" \
     "$RUN_DIR/tmp" "$LOG_DIR" "$BACKUP_DIR"
   if [ "$(id -u)" = 0 ]; then
+    chown 0:0 "$DATA_DIR" "$DATA_DIR/releases" "$CONTROL_DIR" 2>/dev/null || true
     chown -R "$CORE_UID:$CORE_GID" "$DATA_DIR/config" "$AUTH_DIR" \
       "$DATA_DIR/data" "$PLUGIN_ROOT" "$RUN_DIR" "$LOG_DIR" 2>/dev/null || true
     bb find "$DATA_DIR/config" "$AUTH_DIR" "$DATA_DIR/data" "$RUN_DIR" "$LOG_DIR" \
@@ -289,7 +317,7 @@ runtime_check() {
     fi
   fi
   rm -f "$manifest_for_check"
-  version=$(bb timeout 10 "$LOADER" --library-path "$LIB_DIR" "$BINARY" --version 2>&1 | head -1 || true)
+  version=$(run_core_binary "$LOADER" "$LIB_DIR" "$BINARY" --version 2>&1 | head -1 || true)
   case "$version" in CLIProxyAPI\ Version:*) ;; *) log ERROR "core version preflight failed"; return 1 ;; esac
   return 0
 }
@@ -393,10 +421,10 @@ start_locked() {
   cd "$LOG_DIR" || return 1
   if [ "$root_core" = 1 ]; then
     "$BUSYBOX" nohup "$LOADER" --library-path "$LIB_DIR" "$BINARY" -config "$CONFIG" \
-      >>"$CORE_LOG" 2>&1 </dev/null &
+      >>"$CORE_LOG" 2>&1 </dev/null 8>&- 9>&- &
   else
     "$BUSYBOX" nohup "$BUSYBOX" setuidgid "$CORE_UID:$CORE_GID" "$LOADER" --library-path "$LIB_DIR" \
-      "$BINARY" -config "$CONFIG" >>"$CORE_LOG" 2>&1 </dev/null &
+      "$BINARY" -config "$CONFIG" >>"$CORE_LOG" 2>&1 </dev/null 8>&- 9>&- &
   fi
   pid=$!
   cd / || true
@@ -428,17 +456,66 @@ start_locked() {
   return 0
 }
 
+lifecycle_lock_is_inherited() {
+  [ "${CPA_LIFECYCLE_LOCK_HELD:-0}" = 1 ] || return 1
+  inherited_lock=$(bb readlink "/proc/$$/fd/9" 2>/dev/null || true)
+  [ "$inherited_lock" = "$LOCK_FILE" ] || return 1
+  bb flock -n 9
+}
+
+run_lifecycle_locked() {
+  contention=$1
+  operation=$2
+  shift 2
+  if lifecycle_lock_is_inherited; then
+    "$operation" "$@"
+    return
+  fi
+  (
+    if [ "$contention" = wait ]; then
+      bb flock 9 || { log ERROR "unable to acquire lifecycle lock"; exit 1; }
+    elif ! bb flock -n 9; then
+      if [ "$contention" = ignore ]; then
+        log INFO "another lifecycle operation is in progress"
+        exit 0
+      fi
+      log ERROR "another lifecycle operation is in progress"
+      exit 1
+    fi
+    "$operation" "$@"
+  ) 9>"$LOCK_FILE"
+}
+
 start_service() {
   require_root
-  prepare_mutable_dirs
+  prepare_lifecycle_lock
   mode=${1:-manual}
-  (
-    if ! bb flock -n 9; then
-      log INFO "another lifecycle operation is in progress"
-      exit 0
-    fi
-    start_locked "$mode"
-  ) 9>"$LOCK_FILE"
+  contention=fail
+  [ "$mode" = boot ] && contention=wait
+  [ "$mode" = watchdog ] && contention=ignore
+  run_lifecycle_locked "$contention" start_locked "$mode"
+}
+
+stop_locked() {
+  prepare_mutable_dirs
+  stop_process "${1:-1}"
+}
+
+stop_service() {
+  require_root
+  prepare_lifecycle_lock
+  run_lifecycle_locked wait stop_locked "${1:-1}"
+}
+
+restart_locked() {
+  prepare_mutable_dirs
+  stop_process 0 && start_locked manual
+}
+
+restart_service() {
+  require_root
+  prepare_lifecycle_lock
+  run_lifecycle_locked wait restart_locked
 }
 
 status_service() {
@@ -446,7 +523,7 @@ status_service() {
   echo "CLIProxyAPI module status"
   echo "  data: $DATA_DIR"
   echo "  release: $(readlink "$CURRENT" 2>/dev/null || echo missing)"
-  if version=$(bb timeout 10 "$LOADER" --library-path "$LIB_DIR" "$BINARY" --version 2>/dev/null | head -1); then
+  if version=$(run_core_binary "$LOADER" "$LIB_DIR" "$BINARY" --version 2>/dev/null | head -1); then
     echo "  version: $version"
   else
     echo "  version: unavailable"
@@ -466,8 +543,7 @@ status_service() {
   is_running && [ "$(listener_state)" = loopback ]
 }
 
-doctor() {
-  require_root
+doctor_locked() {
   prepare_mutable_dirs
   failed=0
   runtime_check || failed=1
@@ -485,14 +561,25 @@ doctor() {
   log INFO "doctor passed"
 }
 
-backup_state() {
+doctor() {
   require_root
+  prepare_lifecycle_lock
+  run_lifecycle_locked wait doctor_locked
+}
+
+backup_state_locked() {
   prepare_mutable_dirs
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   archive=$BACKUP_DIR/cli-proxy-api-state.$stamp.tar.gz
   (cd "$DATA_DIR" && bb tar -czf "$archive" config auth data plugins) || die "backup failed"
   chmod 0600 "$archive"
   log INFO "backup created: $archive"
+}
+
+backup_state() {
+  require_root
+  prepare_lifecycle_lock
+  run_lifecycle_locked wait backup_state_locked
 }
 
 json_asset_url() {
@@ -532,15 +619,19 @@ select_release() {
   [ "$(readlink "$CURRENT" 2>/dev/null)" = "$target" ]
 }
 
-update_core() {
-  require_root
+update_core_locked() {
   prepare_mutable_dirs
   runtime_check || return 1
   api=${CPA_RELEASE_API_URL:-https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest}
-  work=$RUN_DIR/update.$$
+  work=$CONTROL_DIR/update.$$
+  staged_release=
   rm -rf "$work"
   mkdir -p "$work"
-  trap 'rm -rf "$work"' EXIT HUP INT TERM
+  cleanup_update() {
+    rm -rf "$work"
+    [ -z "$staged_release" ] || rm -rf "$staged_release"
+  }
+  trap cleanup_update EXIT HUP INT TERM
   export SSL_CERT_FILE="$CA_FILE"
   export SSL_CERT_DIR="$CURRENT/ca"
 
@@ -563,32 +654,65 @@ update_core() {
   actual=$(bb sha256sum "$archive" | bb awk '{print $1}')
   [ -n "$expected" ] && [ "$actual" = "$expected" ] || die "core checksum mismatch"
 
+  members=$work/archive-members.txt
+  bb tar -tzf "$archive" >"$members" || die "unable to inspect core archive"
+  core_members=$(bb grep -c '^cli-proxy-api$' "$members" || true)
+  [ "$core_members" = 1 ] || die "core archive must contain one root-level cli-proxy-api"
+  while IFS= read -r member; do
+    case "$member" in
+      cli-proxy-api|LICENSE|README.md|README_CN.md|config.example.yaml) ;;
+      *) die "unexpected core archive member: $member" ;;
+    esac
+  done <"$members"
+
   extract=$work/extract
   mkdir -p "$extract"
-  bb tar -xzf "$archive" -C "$extract" || die "core archive extraction failed"
-  candidate=$(bb find "$extract" -type f -name cli-proxy-api | head -1)
-  [ -f "$candidate" ] || die "core binary missing from release"
+  candidate=$extract/cli-proxy-api
+  bb tar -xOzf "$archive" cli-proxy-api >"$candidate" || die "core archive extraction failed"
+  [ -s "$candidate" ] && [ ! -L "$candidate" ] || die "core binary missing from release"
   chmod 0755 "$candidate"
-  candidate_version=$(bb timeout 10 "$LOADER" --library-path "$LIB_DIR" "$candidate" --version 2>/dev/null | head -1 || true)
+  current_core_sha=$(bb sha256sum "$BINARY" | bb awk '{print $1}')
+  candidate_core_sha=$(bb sha256sum "$candidate" | bb awk '{print $1}')
+  current_version=$(bb sed -n 's/^core_version=//p' "$RUNTIME_VERSION" | head -1)
+  if [ "$current_core_sha" = "$candidate_core_sha" ] && [ "$current_version" = "$version" ]; then
+    log INFO "core $version is already current"
+    cleanup_update
+    trap - EXIT HUP INT TERM
+    return 0
+  fi
+
+  old_target=$(readlink "$CURRENT") || die "unable to resolve current release"
+  current_resolved=$(bb readlink -f "$CURRENT") || die "unable to resolve current release path"
+  new_release=$DATA_DIR/releases/core-$version-$actual
+  [ "$new_release" != "$current_resolved" ] || die "candidate release path is already active"
+  rm -rf "$new_release"
+  staged_release=$DATA_DIR/releases/.update-staging.$$.$actual
+  rm -rf "$staged_release"
+  mkdir -p "$staged_release"
+  chmod 0755 "$staged_release"
+  bb cp -a "$CURRENT/." "$staged_release/" || die "unable to stage candidate release"
+  bb cp -p "$candidate" "$staged_release/bin/cli-proxy-api" || die "unable to install candidate core"
+  chmod 0755 "$staged_release" "$staged_release/bin" "$staged_release/lib" \
+    "$staged_release/bin/cli-proxy-api"
+
+  candidate_version=$(run_core_binary "$staged_release/lib/ld-linux-aarch64.so.1" \
+    "$staged_release/lib" "$staged_release/bin/cli-proxy-api" --version 2>/dev/null | head -1 || true)
   case "$candidate_version" in CLIProxyAPI\ Version:*) ;; *) die "candidate version preflight failed" ;; esac
   reported_version=$(printf '%s\n' "$candidate_version" | bb sed -n 's/^CLIProxyAPI Version: \([^,]*\).*/\1/p')
   [ "$reported_version" = "$version" ] || die "candidate version $reported_version does not match release $version"
 
-  new_release=$DATA_DIR/releases/core-$version
-  rm -rf "$new_release"
-  mkdir -p "$new_release"
-  bb cp -a "$CURRENT/." "$new_release/" || die "unable to stage candidate release"
-  bb cp -p "$candidate" "$new_release/bin/cli-proxy-api" || die "unable to install candidate core"
-  chmod 0755 "$new_release/bin/cli-proxy-api"
-  bb sed -i "s/^release_id=.*/release_id=core-$version/; s/^core_version=.*/core_version=$version/" "$new_release/runtime.version"
+  bb sed -i '/^release_id=/d; /^core_version=/d; /^glibc_baseline=/d; /^build_input=/d; /^core_asset=/d; /^core_asset_sha256=/d' \
+    "$staged_release/runtime.version"
+  printf 'release_id=core-%s\ncore_version=%s\nglibc_baseline=unknown\nbuild_input=runtime-update\ncore_asset=%s\ncore_asset_sha256=%s\n' \
+    "$version" "$version" "$asset_name" "$actual" >>"$staged_release/runtime.version"
   (
-    cd "$new_release"
+    cd "$staged_release"
     bb find . -type f ! -name checksums.sha256 -print | LC_ALL=C sort | while read -r file; do
       bb sha256sum "${file#./}"
     done >checksums.sha256
   )
-
-  old_target=$(readlink "$CURRENT")
+  bb mv "$staged_release" "$new_release" || die "unable to publish candidate release"
+  staged_release=
   was_running=0
   is_running && was_running=1
   if [ "$was_running" = 0 ] && [ -n "$(module_listener_pids)" ]; then
@@ -601,11 +725,11 @@ update_core() {
   fi
   select_release "$new_release" || die "unable to select candidate release"
   if [ "$was_running" = 1 ]; then
-    if ! start_service update; then
+    if ! start_locked update; then
       log ERROR "candidate failed; rolling back to $old_target"
       stop_process 0
       select_release "$old_target" || die "rollback symlink failed"
-      start_service rollback || die "rollback service failed"
+      start_locked rollback || die "rollback service failed"
       rm -rf "$new_release"
       return 1
     fi
@@ -615,18 +739,31 @@ update_core() {
   trap - EXIT HUP INT TERM
 }
 
-purge_data() {
+update_core() {
   require_root
+  prepare_lifecycle_lock
+  run_lifecycle_locked fail update_core_locked
+}
+
+purge_data_locked() {
   [ "${1:-}" = --yes ] || die "purge-data requires --yes; uninstall preserves data"
-  stop_process 1 || die "unable to release port $PORT before purge"
   purge_allowed=0
   [ "$DATA_DIR" = /data/local/cli-proxy-api ] && purge_allowed=1
   if [ "${CPA_TEST_MODE:-0}" = 1 ]; then
     case "$DATA_DIR" in "${TMPDIR:-/nonexistent}"/cpa-test-*) purge_allowed=1 ;; esac
   fi
   [ "$purge_allowed" = 1 ] || die "refusing unsafe purge path: $DATA_DIR"
-  rm -rf "$DATA_DIR"
+  prepare_mutable_dirs
+  stop_process 1 || die "unable to release port $PORT before purge"
+  rm -rf "$DATA_DIR" || die "unable to remove persistent data"
+  [ ! -e "$DATA_DIR" ] || die "persistent data still exists after purge"
   log INFO "persistent CLIProxyAPI data removed"
+}
+
+purge_data() {
+  require_root
+  prepare_lifecycle_lock
+  run_lifecycle_locked wait purge_data_locked "${1:-}"
 }
 
 usage() {
@@ -654,12 +791,12 @@ case "$command_name" in
     case "${2:-}" in --boot) mode=boot ;; --watchdog) mode=watchdog ;; '' ) mode=manual ;; *) die "invalid start option" ;; esac
     start_service "$mode"
     ;;
-  stop) require_root; prepare_mutable_dirs; stop_process 1 ;;
-  restart) require_root; prepare_mutable_dirs; stop_process 0 && start_service manual ;;
+  stop) stop_service 1 ;;
+  restart) restart_service ;;
   status) status_service ;;
   is-running) is_running ;;
   doctor) doctor ;;
-  version) runtime_paths; bb timeout 10 "$LOADER" --library-path "$LIB_DIR" "$BINARY" --version ;;
+  version) runtime_paths; run_core_binary "$LOADER" "$LIB_DIR" "$BINARY" --version ;;
   log)
     lines=${2:-20}
     case "$lines" in ''|*[!0-9]*) die "log line count must be numeric" ;; esac
